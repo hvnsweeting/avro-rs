@@ -15,9 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use apache_avro::Schema;
+use apache_avro::{
+    Reader, Schema, Writer,
+    reader::datum::GenericDatumReader,
+    schema::{Name, ResolvedSchema},
+    writer::datum::GenericDatumWriter,
+};
 use apache_avro_test_helper::TestResult;
 use pretty_assertions::assert_eq;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 #[test]
@@ -241,6 +247,154 @@ fn test_parse_list_null_namespace_referenced_from_named_namespace() -> TestResul
     let schemas_2 = Schema::parse_list([outer_schema, null_ns_schema])?;
     assert_eq!(schemas_1[0], schemas_2[1]);
     assert_eq!(schemas_1[1], schemas_2[0]);
+
+    let rs = ResolvedSchema::new_with_schemata(vec![&schemas_1[0], &schemas_1[1]])?;
+    assert!(rs.get_names().contains_key(&Name::new("NullRec")?));
+    assert!(
+        rs.get_names()
+            .contains_key(&Name::new("com.example.Outer")?)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_nested_empty_namespace_alternating_levels() -> TestResult {
+    // Matches Avro Java Test G: ns1 -> "" -> ns2 -> ""
+    let schema_str = r#"{
+        "type": "record",
+        "name": "R1",
+        "namespace": "ns1",
+        "fields": [
+            {
+                "name": "r2",
+                "type": {
+                    "type": "record",
+                    "name": "R2",
+                    "namespace": "",
+                    "fields": [
+                        {
+                            "name": "r3",
+                            "type": {
+                                "type": "record",
+                                "name": "R3",
+                                "namespace": "ns2",
+                                "fields": [
+                                    {
+                                        "name": "r4",
+                                        "type": {
+                                            "type": "record",
+                                            "name": "R4",
+                                            "namespace": "",
+                                            "fields": [{"name": "x", "type": "int"}]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    }"#;
+
+    let schema = Schema::parse_str(schema_str)?;
+    let expected_canonical = r#"{"name":"ns1.R1","type":"record","fields":[{"name":"r2","type":{"name":"R2","type":"record","fields":[{"name":"r3","type":{"name":"ns2.R3","type":"record","fields":[{"name":"r4","type":{"name":"R4","type":"record","fields":[{"name":"x","type":"int"}]}}]}}]}}]}"#;
+    assert_eq!(schema.canonical_form(), expected_canonical);
+
+    let rs = ResolvedSchema::new(&schema)?;
+    assert_eq!(rs.get_names().len(), 4);
+    for expected_name in ["ns1.R1", "R2", "ns2.R3", "R4"] {
+        assert!(
+            rs.get_names().contains_key(&Name::new(expected_name)?),
+            "Missing {expected_name} in {:?}",
+            rs.get_names().keys().collect::<Vec<_>>()
+        );
+    }
+
+    let serialized = serde_json::to_string(&schema)?;
+    let reparsed = Schema::parse_str(&serialized)?;
+    assert_eq!(reparsed.canonical_form(), expected_canonical);
+    assert_eq!(schema, reparsed);
+
+    Ok(())
+}
+
+#[test]
+fn test_nested_empty_namespace_recursive_serde_and_ocf_roundtrip() -> TestResult {
+    // Matches Avro Java Test #9:
+    // Recursive nested empty-namespace record, tested with SchemaAwareSerializer/Deserializer
+    // AND Object Container File Writer/Reader round-trip!
+    let schema_str = r#"{
+        "type": "record",
+        "name": "Outer",
+        "namespace": "com.example",
+        "fields": [
+            {
+                "name": "head",
+                "type": {
+                    "type": "record",
+                    "name": "Node",
+                    "namespace": "",
+                    "fields": [
+                        { "name": "val", "type": "int" },
+                        { "name": "next", "type": ["null", "Node"] }
+                    ]
+                }
+            }
+        ]
+    }"#;
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Node {
+        val: i32,
+        next: Option<Box<Node>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Outer {
+        head: Node,
+    }
+
+    let schema = Schema::parse_str(schema_str)?;
+    let rs = ResolvedSchema::new(&schema)?;
+    assert!(
+        rs.get_names()
+            .contains_key(&Name::new("com.example.Outer")?)
+    );
+    assert!(rs.get_names().contains_key(&Name::new("Node")?));
+
+    let data = Outer {
+        head: Node {
+            val: 1,
+            next: Some(Box::new(Node { val: 2, next: None })),
+        },
+    };
+
+    // 1. Datum serde round-trip (uses SchemaAwareSerializer / SchemaAwareDeserializer)
+    let encoded = GenericDatumWriter::builder(&schema)
+        .build()?
+        .write_ser_to_vec(&data)?;
+    let decoded: Outer = GenericDatumReader::builder(&schema)
+        .build()?
+        .read_deser(&mut &encoded[..])?;
+    assert_eq!(decoded, data);
+
+    // 2. OCF Writer -> Reader round-trip (serializes schema into OCF header and re-parses it!)
+    let mut writer = Writer::new(&schema, Vec::new())?;
+    writer.append_ser(&data)?;
+    let ocf_bytes = writer.into_inner()?;
+
+    let reader = Reader::new(&ocf_bytes[..])?;
+    assert_eq!(
+        reader.writer_schema().canonical_form(),
+        schema.canonical_form()
+    );
+    let mut read_items = Vec::new();
+    for item in reader.into_deser_iter::<Outer>() {
+        read_items.push(item?);
+    }
+    assert_eq!(read_items, vec![data]);
 
     Ok(())
 }

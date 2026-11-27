@@ -170,37 +170,30 @@ pub fn resolve_names<'s, 'n>(
             ..
         })
         | Schema::Duration(FixedSchema { name, .. }) => {
-            let fully_qualified_name = name.fully_qualified_name(enclosing_namespace).into_owned();
-            if names.contains_key(&fully_qualified_name)
-                || known_schemata.contains_key(&fully_qualified_name)
-            {
-                Err(Details::AmbiguousSchemaDefinition(fully_qualified_name).into())
+            // Named schema definitions already store their resolved Name (where
+            // `namespace() == None` represents the explicit null namespace "").
+            if names.contains_key(name) || known_schemata.contains_key(name) {
+                Err(Details::AmbiguousSchemaDefinition(name.clone()).into())
             } else {
-                names.insert(fully_qualified_name, schema);
+                names.insert(name.clone(), schema);
                 Ok(())
             }
         }
         Schema::Record(RecordSchema { name, fields, .. }) => {
-            let fully_qualified_name = name.fully_qualified_name(enclosing_namespace).into_owned();
-            if names.contains_key(&fully_qualified_name)
-                || known_schemata.contains_key(&fully_qualified_name)
-            {
-                Err(Details::AmbiguousSchemaDefinition(fully_qualified_name).into())
+            if names.contains_key(name) || known_schemata.contains_key(name) {
+                Err(Details::AmbiguousSchemaDefinition(name.clone()).into())
             } else {
-                let record_namespace = fully_qualified_name.namespace().map(ToString::to_string);
-                names.insert(fully_qualified_name, schema);
+                names.insert(name.clone(), schema);
                 for field in fields {
-                    resolve_names(
-                        &field.schema,
-                        names,
-                        record_namespace.as_deref(),
-                        known_schemata,
-                    )?;
+                    resolve_names(&field.schema, names, name.namespace(), known_schemata)?;
                 }
                 Ok(())
             }
         }
         Schema::Ref { name } => {
+            if names.contains_key(name) || known_schemata.contains_key(name) {
+                return Ok(());
+            }
             let fully_qualified_name = name.fully_qualified_name(enclosing_namespace);
             if names.contains_key(&fully_qualified_name)
                 || known_schemata.contains_key(&fully_qualified_name)
