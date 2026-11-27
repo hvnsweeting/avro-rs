@@ -26,7 +26,7 @@ mod union;
 
 use crate::schema::record::RecordFieldWithEnclosingNamespace;
 pub(crate) use crate::schema::resolve::{
-    ResolvedOwnedSchema, resolve_names, resolve_names_with_schemata,
+    ResolvedOwnedSchema, lookup_schema, resolve_names, resolve_names_with_schemata,
 };
 pub use crate::schema::{
     name::{Alias, Aliases, Name, Names, NamesRef, Namespace, NamespaceRef},

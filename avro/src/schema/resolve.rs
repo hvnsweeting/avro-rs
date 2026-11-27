@@ -17,10 +17,11 @@
 
 use crate::error::Details;
 use crate::schema::{
-    DecimalSchema, EnumSchema, FixedSchema, InnerDecimalSchema, NamesRef, NamespaceRef,
+    DecimalSchema, EnumSchema, FixedSchema, InnerDecimalSchema, Name, NamesRef, NamespaceRef,
     RecordSchema, UnionSchema, UuidSchema,
 };
 use crate::{AvroResult, Error, Schema};
+use std::borrow::Borrow;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -138,6 +139,25 @@ impl TryFrom<Schema> for ResolvedOwnedSchema {
     fn try_from(schema: Schema) -> AvroResult<Self> {
         Self::new(schema)
     }
+}
+
+/// Look up a `Schema::Ref` target in `names`, preferring an exact match on `name`
+/// (preserving explicit null-namespace references inside a non-empty enclosing
+/// namespace) and falling back to qualifying with `enclosing_namespace` for
+/// programmatically constructed schemas with unqualified references.
+pub(crate) fn lookup_schema<'a, S: Borrow<Schema>>(
+    names: &'a HashMap<Name, S>,
+    name: &Name,
+    enclosing_namespace: NamespaceRef,
+) -> Option<&'a Schema> {
+    names
+        .get(name)
+        .or_else(|| {
+            enclosing_namespace
+                .filter(|ns| !ns.is_empty())
+                .and_then(|ns| names.get(name.fully_qualified_name(Some(ns)).as_ref()))
+        })
+        .map(Borrow::borrow)
 }
 
 /// Resolve all references in the schema, saving any named type found in `names`

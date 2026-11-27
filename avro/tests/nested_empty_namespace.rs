@@ -19,6 +19,7 @@ use apache_avro::{
     Reader, Schema, Writer,
     reader::datum::GenericDatumReader,
     schema::{Name, ResolvedSchema},
+    types::Value,
     writer::datum::GenericDatumWriter,
 };
 use apache_avro_test_helper::TestResult;
@@ -172,93 +173,6 @@ fn test_nested_empty_namespace_serialize_and_roundtrip_all_named_types() -> Test
 }
 
 #[test]
-fn test_parser_null_namespace_reference_fallback() -> TestResult {
-    // Matches Avro Java ParseContext.find: unqualified refs in non-empty namespaces fall back
-    // to the null namespace when not found in the enclosing namespace.
-    let schema_str = r#"{
-        "type": "record",
-        "name": "Outer",
-        "namespace": "com.example",
-        "fields": [
-            {
-                "name": "inner",
-                "type": {
-                    "type": "record",
-                    "name": "Inner",
-                    "namespace": "",
-                    "fields": [
-                        {
-                            "name": "deep",
-                            "type": {
-                                "type": "record",
-                                "name": "Deep",
-                                "fields": [{"name": "x", "type": "int"}]
-                            }
-                        },
-                        { "name": "deep_ref", "type": "Deep" }
-                    ]
-                }
-            },
-            { "name": "inner_ref", "type": "Inner" },
-            { "name": "deep_ref_from_outer", "type": "Deep" },
-            {
-                "name": "sibling",
-                "type": {
-                    "type": "record",
-                    "name": "Sibling",
-                    "namespace": "other.ns",
-                    "fields": [
-                        { "name": "ref_inner", "type": "Inner" },
-                        { "name": "ref_deep", "type": "Deep" }
-                    ]
-                }
-            }
-        ]
-    }"#;
-
-    let schema = Schema::parse_str(schema_str)?;
-    let expected_canonical = r#"{"name":"com.example.Outer","type":"record","fields":[{"name":"inner","type":{"name":"Inner","type":"record","fields":[{"name":"deep","type":{"name":"Deep","type":"record","fields":[{"name":"x","type":"int"}]}},{"name":"deep_ref","type":"Deep"}]}},{"name":"inner_ref","type":"Inner"},{"name":"deep_ref_from_outer","type":"Deep"},{"name":"sibling","type":{"name":"other.ns.Sibling","type":"record","fields":[{"name":"ref_inner","type":"Inner"},{"name":"ref_deep","type":"Deep"}]}}]}"#;
-    assert_eq!(schema.canonical_form(), expected_canonical);
-
-    let serialized = serde_json::to_string(&schema)?;
-    let reparsed = Schema::parse_str(&serialized)?;
-    assert_eq!(reparsed.canonical_form(), expected_canonical);
-    assert_eq!(schema, reparsed);
-
-    Ok(())
-}
-
-#[test]
-fn test_parse_list_null_namespace_referenced_from_named_namespace() -> TestResult {
-    let null_ns_schema = r#"{
-        "type": "record",
-        "name": "NullRec",
-        "namespace": "",
-        "fields": [{"name": "x", "type": "int"}]
-    }"#;
-    let outer_schema = r#"{
-        "type": "record",
-        "name": "Outer",
-        "namespace": "com.example",
-        "fields": [{"name": "inner", "type": "NullRec"}]
-    }"#;
-
-    let schemas_1 = Schema::parse_list([null_ns_schema, outer_schema])?;
-    let schemas_2 = Schema::parse_list([outer_schema, null_ns_schema])?;
-    assert_eq!(schemas_1[0], schemas_2[1]);
-    assert_eq!(schemas_1[1], schemas_2[0]);
-
-    let rs = ResolvedSchema::new_with_schemata(vec![&schemas_1[0], &schemas_1[1]])?;
-    assert!(rs.get_names().contains_key(&Name::new("NullRec")?));
-    assert!(
-        rs.get_names()
-            .contains_key(&Name::new("com.example.Outer")?)
-    );
-
-    Ok(())
-}
-
-#[test]
 fn test_nested_empty_namespace_alternating_levels() -> TestResult {
     // Matches Avro Java Test G: ns1 -> "" -> ns2 -> ""
     let schema_str = r#"{
@@ -316,6 +230,186 @@ fn test_nested_empty_namespace_alternating_levels() -> TestResult {
     let reparsed = Schema::parse_str(&serialized)?;
     assert_eq!(reparsed.canonical_form(), expected_canonical);
     assert_eq!(schema, reparsed);
+
+    Ok(())
+}
+
+#[test]
+fn test_nested_empty_namespace_references_from_outer_and_sibling_namespaces() -> TestResult {
+    // Matches Avro Java Test A & C:
+    // Outer(com.example) -> Inner("") -> Deep(no ns, inherits "") + refs without leading dot.
+    let schema_str = r#"{
+        "type": "record",
+        "name": "Outer",
+        "namespace": "com.example",
+        "fields": [
+            {
+                "name": "inner",
+                "type": {
+                    "type": "record",
+                    "name": "Inner",
+                    "namespace": "",
+                    "fields": [
+                        {
+                            "name": "deep",
+                            "type": {
+                                "type": "record",
+                                "name": "Deep",
+                                "fields": [{"name": "x", "type": "int"}]
+                            }
+                        },
+                        { "name": "deep_ref", "type": "Deep" }
+                    ]
+                }
+            },
+            { "name": "inner_ref", "type": "Inner" },
+            { "name": "deep_ref_from_outer", "type": "Deep" },
+            {
+                "name": "sibling",
+                "type": {
+                    "type": "record",
+                    "name": "Sibling",
+                    "namespace": "other.ns",
+                    "fields": [
+                        { "name": "ref_inner", "type": "Inner" },
+                        { "name": "ref_deep", "type": "Deep" }
+                    ]
+                }
+            }
+        ]
+    }"#;
+
+    let schema = Schema::parse_str(schema_str)?;
+    let expected_canonical = r#"{"name":"com.example.Outer","type":"record","fields":[{"name":"inner","type":{"name":"Inner","type":"record","fields":[{"name":"deep","type":{"name":"Deep","type":"record","fields":[{"name":"x","type":"int"}]}},{"name":"deep_ref","type":"Deep"}]}},{"name":"inner_ref","type":"Inner"},{"name":"deep_ref_from_outer","type":"Deep"},{"name":"sibling","type":{"name":"other.ns.Sibling","type":"record","fields":[{"name":"ref_inner","type":"Inner"},{"name":"ref_deep","type":"Deep"}]}}]}"#;
+    assert_eq!(schema.canonical_form(), expected_canonical);
+
+    let rs = ResolvedSchema::new(&schema)?;
+    assert_eq!(rs.get_names().len(), 4);
+    for expected_name in ["com.example.Outer", "Inner", "Deep", "other.ns.Sibling"] {
+        assert!(
+            rs.get_names().contains_key(&Name::new(expected_name)?),
+            "Missing {expected_name} in {:?}",
+            rs.get_names().keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Round-trip serialize -> parse
+    let serialized = serde_json::to_string(&schema)?;
+    let reparsed = Schema::parse_str(&serialized)?;
+    assert_eq!(reparsed.canonical_form(), expected_canonical);
+    assert_eq!(schema, reparsed);
+
+    // Validate, resolve, encode, decode Value
+    let make_deep = |v: i32| Value::Record(vec![("x".into(), Value::Int(v))]);
+    let make_inner = |a: i32, b: i32| {
+        Value::Record(vec![
+            ("deep".into(), make_deep(a)),
+            ("deep_ref".into(), make_deep(b)),
+        ])
+    };
+    let val = Value::Record(vec![
+        ("inner".into(), make_inner(1, 2)),
+        ("inner_ref".into(), make_inner(3, 4)),
+        ("deep_ref_from_outer".into(), make_deep(5)),
+        (
+            "sibling".into(),
+            Value::Record(vec![
+                ("ref_inner".into(), make_inner(6, 7)),
+                ("ref_deep".into(), make_deep(8)),
+            ]),
+        ),
+    ]);
+
+    assert!(val.validate(&schema));
+    let resolved_val = val.clone().resolve(&schema)?;
+    assert_eq!(resolved_val, val);
+
+    let encoded = GenericDatumWriter::builder(&schema)
+        .build()?
+        .write_value_to_vec(val.clone())?;
+    let decoded = GenericDatumReader::builder(&schema)
+        .build()?
+        .read_value(&mut &encoded[..])?;
+    assert_eq!(decoded, val);
+
+    Ok(())
+}
+
+#[test]
+fn test_nested_empty_namespace_coexists_with_same_simple_name_in_outer_namespace() -> TestResult {
+    // Matches Avro Java Test B:
+    // Both `Inner` (namespace: "") and `com.example.Inner` (inherits com.example) coexist.
+    let schema_str = r#"{
+        "type": "record",
+        "name": "Outer",
+        "namespace": "com.example",
+        "fields": [
+            {
+                "name": "inner_null",
+                "type": {
+                    "type": "record",
+                    "name": "Inner",
+                    "namespace": "",
+                    "fields": [{"name": "a", "type": "int"}]
+                }
+            },
+            {
+                "name": "inner_outer",
+                "type": {
+                    "type": "record",
+                    "name": "Inner",
+                    "fields": [{"name": "b", "type": "string"}]
+                }
+            },
+            { "name": "ref_outer", "type": "Inner" },
+            { "name": "ref_null", "type": ".Inner" }
+        ]
+    }"#;
+
+    let schema = Schema::parse_str(schema_str)?;
+    let expected_canonical = r#"{"name":"com.example.Outer","type":"record","fields":[{"name":"inner_null","type":{"name":"Inner","type":"record","fields":[{"name":"a","type":"int"}]}},{"name":"inner_outer","type":{"name":"com.example.Inner","type":"record","fields":[{"name":"b","type":"string"}]}},{"name":"ref_outer","type":"com.example.Inner"},{"name":"ref_null","type":"Inner"}]}"#;
+    assert_eq!(schema.canonical_form(), expected_canonical);
+
+    let rs = ResolvedSchema::new(&schema)?;
+    assert_eq!(rs.get_names().len(), 3);
+    for expected_name in ["com.example.Outer", "Inner", "com.example.Inner"] {
+        assert!(
+            rs.get_names().contains_key(&Name::new(expected_name)?),
+            "Missing {expected_name} in {:?}",
+            rs.get_names().keys().collect::<Vec<_>>()
+        );
+    }
+
+    let val = Value::Record(vec![
+        (
+            "inner_null".into(),
+            Value::Record(vec![("a".into(), Value::Int(10))]),
+        ),
+        (
+            "inner_outer".into(),
+            Value::Record(vec![("b".into(), Value::String("hi".into()))]),
+        ),
+        (
+            "ref_outer".into(),
+            Value::Record(vec![("b".into(), Value::String("world".into()))]),
+        ),
+        (
+            "ref_null".into(),
+            Value::Record(vec![("a".into(), Value::Int(20))]),
+        ),
+    ]);
+
+    assert!(val.validate(&schema));
+    let resolved_val = val.clone().resolve(&schema)?;
+    assert_eq!(resolved_val, val);
+
+    let encoded = GenericDatumWriter::builder(&schema)
+        .build()?
+        .write_value_to_vec(val.clone())?;
+    let decoded = GenericDatumReader::builder(&schema)
+        .build()?
+        .read_value(&mut &encoded[..])?;
+    assert_eq!(decoded, val);
 
     Ok(())
 }
@@ -395,6 +489,122 @@ fn test_nested_empty_namespace_recursive_serde_and_ocf_roundtrip() -> TestResult
         read_items.push(item?);
     }
     assert_eq!(read_items, vec![data]);
+
+    Ok(())
+}
+
+#[test]
+fn test_parse_list_null_namespace_referenced_from_named_namespace() -> TestResult {
+    let null_ns_schema = r#"{
+        "type": "record",
+        "name": "NullRec",
+        "namespace": "",
+        "fields": [{"name": "x", "type": "int"}]
+    }"#;
+    let outer_schema = r#"{
+        "type": "record",
+        "name": "Outer",
+        "namespace": "com.example",
+        "fields": [{"name": "inner", "type": "NullRec"}]
+    }"#;
+
+    let schemas_1 = Schema::parse_list([null_ns_schema, outer_schema])?;
+    let schemas_2 = Schema::parse_list([outer_schema, null_ns_schema])?;
+    assert_eq!(schemas_1[0], schemas_2[1]);
+    assert_eq!(schemas_1[1], schemas_2[0]);
+
+    let rs = ResolvedSchema::new_with_schemata(vec![&schemas_1[0], &schemas_1[1]])?;
+    assert!(rs.get_names().contains_key(&Name::new("NullRec")?));
+    assert!(
+        rs.get_names()
+            .contains_key(&Name::new("com.example.Outer")?)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_nested_empty_namespace_in_union_and_denormalize_roundtrip() -> TestResult {
+    // Union variant with nested empty namespace record inside a namespaced outer record.
+    let schema_str = r#"{
+        "type": "record",
+        "name": "Outer",
+        "namespace": "com.example",
+        "fields": [
+            {
+                "name": "opt_inner",
+                "type": [
+                    "null",
+                    {
+                        "type": "record",
+                        "name": "Inner",
+                        "namespace": "",
+                        "fields": [
+                            {
+                                "name": "deep",
+                                "type": {
+                                    "type": "record",
+                                    "name": "Deep",
+                                    "fields": [{"name": "v", "type": "int"}]
+                                }
+                            },
+                            { "name": "deep_ref", "type": "Deep" }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }"#;
+
+    let schema = Schema::parse_str(schema_str)?;
+    let val = Value::Record(vec![(
+        "opt_inner".into(),
+        Value::Union(
+            1,
+            Box::new(Value::Record(vec![
+                (
+                    "deep".into(),
+                    Value::Record(vec![("v".into(), Value::Int(7))]),
+                ),
+                (
+                    "deep_ref".into(),
+                    Value::Record(vec![("v".into(), Value::Int(8))]),
+                ),
+            ])),
+        ),
+    )]);
+    assert!(val.validate(&schema));
+    let resolved = val.clone().resolve(&schema)?;
+    assert_eq!(resolved, val);
+
+    let encoded = GenericDatumWriter::builder(&schema)
+        .build()?
+        .write_value_to_vec(val.clone())?;
+    let decoded = GenericDatumReader::builder(&schema)
+        .build()?
+        .read_value(&mut &encoded[..])?;
+    assert_eq!(decoded, val);
+
+    // Denormalizing an external null-namespace schema into a namespaced record and serializing
+    // must preserve the null namespace on round-trip.
+    let null_ns = r#"{
+        "type": "record",
+        "name": "ExternalNull",
+        "namespace": "",
+        "fields": [{"name": "x", "type": "int"}]
+    }"#;
+    let outer = r#"{
+        "type": "record",
+        "name": "Outer",
+        "namespace": "com.example",
+        "fields": [{"name": "ext", "type": "ExternalNull"}]
+    }"#;
+    let (mut outer_schema, schemata) = Schema::parse_str_with_list(outer, [null_ns])?;
+    outer_schema.denormalize(&schemata)?;
+    let serialized = serde_json::to_string(&outer_schema)?;
+    let reparsed = Schema::parse_str(&serialized)?;
+    assert_eq!(reparsed.canonical_form(), outer_schema.canonical_form());
+    assert_eq!(reparsed, outer_schema);
 
     Ok(())
 }

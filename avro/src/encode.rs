@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::schema::{InnerDecimalSchema, NamespaceRef, UuidSchema};
+use crate::schema::{InnerDecimalSchema, NamespaceRef, UuidSchema, lookup_schema};
 use crate::{
     AvroResult,
     bigdecimal::serialize_big_decimal,
@@ -70,13 +70,12 @@ pub(crate) fn encode_internal<W: Write, S: Borrow<Schema>>(
     writer: &mut W,
 ) -> AvroResult<usize> {
     if let Schema::Ref { name } = schema {
-        let fully_qualified_name = name.fully_qualified_name(enclosing_namespace);
-        let resolved = names
-            .get(&fully_qualified_name)
-            .ok_or(Details::SchemaResolutionError(
-                fully_qualified_name.into_owned(),
-            ))?;
-        return encode_internal(value, resolved.borrow(), names, enclosing_namespace, writer);
+        let resolved = lookup_schema(names, name, enclosing_namespace).ok_or_else(|| {
+            Details::SchemaResolutionError(
+                name.fully_qualified_name(enclosing_namespace).into_owned(),
+            )
+        })?;
+        return encode_internal(value, resolved, names, resolved.namespace(), writer);
     }
 
     match value {
@@ -292,7 +291,7 @@ pub(crate) fn encode_internal<W: Write, S: Borrow<Schema>>(
                 ..
             }) = *schema
             {
-                let record_namespace = name.namespace().or(enclosing_namespace);
+                let record_namespace = name.namespace();
 
                 let mut lookup = HashMap::new();
                 value_fields.iter().for_each(|(name, field)| {

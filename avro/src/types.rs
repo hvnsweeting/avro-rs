@@ -16,7 +16,7 @@
 // under the License.
 
 //! Logic handling the intermediate representation of Avro values.
-use crate::schema::{InnerDecimalSchema, NamespaceRef, UuidSchema};
+use crate::schema::{InnerDecimalSchema, NamespaceRef, UuidSchema, lookup_schema};
 use crate::{
     AvroResult, Error,
     bigdecimal::{deserialize_big_decimal, serialize_big_decimal},
@@ -451,19 +451,18 @@ impl Value {
         enclosing_namespace: NamespaceRef,
     ) -> Option<String> {
         match (self, schema) {
-            (_, Schema::Ref { name }) => {
-                let name = name.fully_qualified_name(enclosing_namespace);
-                names.get(&name).map_or_else(
+            (_, Schema::Ref { name }) => lookup_schema(names, name, enclosing_namespace)
+                .map_or_else(
                     || {
+                        let name = name.fully_qualified_name(enclosing_namespace);
                         Some(format!(
                             "Unresolved schema reference: '{:?}'. Parsed names: {:?}",
                             name,
                             names.keys()
                         ))
                     },
-                    |s| self.validate_internal(s.borrow(), names, name.namespace()),
-                )
-            }
+                    |s| self.validate_internal(s, names, s.namespace()),
+                ),
             (&Value::Null, &Schema::Null) => None,
             (&Value::Boolean(_), &Schema::Boolean) => None,
             (&Value::Int(_), &Schema::Int) => None,
@@ -642,7 +641,7 @@ impl Value {
                 record_fields
                     .iter()
                     .fold(None, |acc, (field_name, record_field)| {
-                        let record_namespace = name.namespace().or(enclosing_namespace);
+                        let record_namespace = name.namespace();
                         match lookup.get(field_name) {
                             Some(idx) => {
                                 let field = &fields[*idx];
@@ -662,10 +661,11 @@ impl Value {
                         }
                     })
             }
-            (Value::Map(items), Schema::Record(RecordSchema { fields, .. })) => {
+            (Value::Map(items), Schema::Record(RecordSchema { name, fields, .. })) => {
+                let record_namespace = name.namespace();
                 fields.iter().fold(None, |acc, field| {
                     if let Some(item) = items.get(&field.name) {
-                        let res = item.validate_internal(&field.schema, names, enclosing_namespace);
+                        let res = item.validate_internal(&field.schema, names, record_namespace);
                         Value::accumulate(acc, res)
                     } else if !field.is_nullable() {
                         Value::accumulate(
@@ -783,18 +783,17 @@ impl Value {
         }
         match schema {
             Schema::Ref { name } => {
-                let name = name.fully_qualified_name(enclosing_namespace);
-
-                if let Some(resolved) = names.get(&name) {
+                if let Some(resolved) = lookup_schema(names, name, enclosing_namespace) {
                     debug!("Resolved {name:?}");
                     self.resolve_internal_depth(
-                        resolved.borrow(),
+                        resolved,
                         names,
-                        name.namespace(),
+                        resolved.namespace(),
                         field_default,
                         depth,
                     )
                 } else {
+                    let name = name.fully_qualified_name(enclosing_namespace);
                     error!("Failed to resolve schema {name:?}");
                     Err(Details::SchemaResolutionError(name.into_owned()).into())
                 }
@@ -818,12 +817,9 @@ impl Value {
                 self.resolve_array(&inner.items, names, enclosing_namespace, depth)
             }
             Schema::Map(inner) => self.resolve_map(&inner.types, names, enclosing_namespace, depth),
-            Schema::Record(RecordSchema { fields, name, .. }) => self.resolve_record(
-                fields,
-                names,
-                name.namespace().or(enclosing_namespace),
-                depth,
-            ),
+            Schema::Record(RecordSchema { fields, name, .. }) => {
+                self.resolve_record(fields, names, name.namespace(), depth)
+            }
             Schema::Decimal(DecimalSchema {
                 scale,
                 precision,

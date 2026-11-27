@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::schema::{InnerDecimalSchema, NamespaceRef, UuidSchema};
+use crate::schema::{InnerDecimalSchema, NamespaceRef, UuidSchema, lookup_schema};
 use crate::{
     AvroResult,
     bigdecimal::deserialize_big_decimal,
@@ -394,7 +394,6 @@ fn decode_internal_body<R: Read, S: Borrow<Schema>>(
             Ok(Value::Union(index as u32, Box::new(value)))
         }
         Schema::Record(RecordSchema { name, fields, .. }) => {
-            let fully_qualified_name = name.fully_qualified_name(enclosing_namespace);
             ctx.debit_items::<(String, Value)>(fields.len())?;
             // Benchmarks indicate ~10% improvement using this method.
             let mut items = Vec::with_capacity(fields.len());
@@ -403,13 +402,7 @@ fn decode_internal_body<R: Read, S: Borrow<Schema>>(
                 // TODO: This clone is also expensive. See if we can do away with it...
                 items.push((
                     field.name.clone(),
-                    decode_internal(
-                        &field.schema,
-                        names,
-                        fully_qualified_name.namespace(),
-                        reader,
-                        ctx,
-                    )?,
+                    decode_internal(&field.schema, names, name.namespace(), reader, ctx)?,
                 ));
             }
             Ok(Value::Record(items))
@@ -436,16 +429,10 @@ fn decode_internal_body<R: Read, S: Borrow<Schema>>(
             })
         }
         Schema::Ref { name } => {
-            let fully_qualified_name = name.fully_qualified_name(enclosing_namespace);
-            if let Some(resolved) = names.get(&fully_qualified_name) {
-                decode_internal(
-                    resolved.borrow(),
-                    names,
-                    fully_qualified_name.namespace(),
-                    reader,
-                    ctx,
-                )
+            if let Some(resolved) = lookup_schema(names, name, enclosing_namespace) {
+                decode_internal(resolved, names, resolved.namespace(), reader, ctx)
             } else {
+                let fully_qualified_name = name.fully_qualified_name(enclosing_namespace);
                 Err(Details::SchemaResolutionError(fully_qualified_name.into_owned()).into())
             }
         }
