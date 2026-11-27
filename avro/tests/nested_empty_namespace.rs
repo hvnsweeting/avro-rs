@@ -164,3 +164,83 @@ fn test_nested_empty_namespace_serialize_and_roundtrip_all_named_types() -> Test
 
     Ok(())
 }
+
+#[test]
+fn test_parser_null_namespace_reference_fallback() -> TestResult {
+    // Matches Avro Java ParseContext.find: unqualified refs in non-empty namespaces fall back
+    // to the null namespace when not found in the enclosing namespace.
+    let schema_str = r#"{
+        "type": "record",
+        "name": "Outer",
+        "namespace": "com.example",
+        "fields": [
+            {
+                "name": "inner",
+                "type": {
+                    "type": "record",
+                    "name": "Inner",
+                    "namespace": "",
+                    "fields": [
+                        {
+                            "name": "deep",
+                            "type": {
+                                "type": "record",
+                                "name": "Deep",
+                                "fields": [{"name": "x", "type": "int"}]
+                            }
+                        },
+                        { "name": "deep_ref", "type": "Deep" }
+                    ]
+                }
+            },
+            { "name": "inner_ref", "type": "Inner" },
+            { "name": "deep_ref_from_outer", "type": "Deep" },
+            {
+                "name": "sibling",
+                "type": {
+                    "type": "record",
+                    "name": "Sibling",
+                    "namespace": "other.ns",
+                    "fields": [
+                        { "name": "ref_inner", "type": "Inner" },
+                        { "name": "ref_deep", "type": "Deep" }
+                    ]
+                }
+            }
+        ]
+    }"#;
+
+    let schema = Schema::parse_str(schema_str)?;
+    let expected_canonical = r#"{"name":"com.example.Outer","type":"record","fields":[{"name":"inner","type":{"name":"Inner","type":"record","fields":[{"name":"deep","type":{"name":"Deep","type":"record","fields":[{"name":"x","type":"int"}]}},{"name":"deep_ref","type":"Deep"}]}},{"name":"inner_ref","type":"Inner"},{"name":"deep_ref_from_outer","type":"Deep"},{"name":"sibling","type":{"name":"other.ns.Sibling","type":"record","fields":[{"name":"ref_inner","type":"Inner"},{"name":"ref_deep","type":"Deep"}]}}]}"#;
+    assert_eq!(schema.canonical_form(), expected_canonical);
+
+    let serialized = serde_json::to_string(&schema)?;
+    let reparsed = Schema::parse_str(&serialized)?;
+    assert_eq!(reparsed.canonical_form(), expected_canonical);
+    assert_eq!(schema, reparsed);
+
+    Ok(())
+}
+
+#[test]
+fn test_parse_list_null_namespace_referenced_from_named_namespace() -> TestResult {
+    let null_ns_schema = r#"{
+        "type": "record",
+        "name": "NullRec",
+        "namespace": "",
+        "fields": [{"name": "x", "type": "int"}]
+    }"#;
+    let outer_schema = r#"{
+        "type": "record",
+        "name": "Outer",
+        "namespace": "com.example",
+        "fields": [{"name": "inner", "type": "NullRec"}]
+    }"#;
+
+    let schemas_1 = Schema::parse_list([null_ns_schema, outer_schema])?;
+    let schemas_2 = Schema::parse_list([outer_schema, null_ns_schema])?;
+    assert_eq!(schemas_1[0], schemas_2[1]);
+    assert_eq!(schemas_1[1], schemas_2[0]);
+
+    Ok(())
+}

@@ -134,6 +134,27 @@ impl Parser {
         }
     }
 
+    /// Try to resolve a candidate `Name` from already-parsed, currently-resolving,
+    /// or not-yet-parsed input schemas.
+    fn try_resolve_ref(&mut self, candidate: &Name) -> AvroResult<Option<Schema>> {
+        if self.parsed_schemas.contains_key(candidate) {
+            return Ok(Some(Schema::Ref {
+                name: candidate.clone(),
+            }));
+        }
+        if let Some(resolving_schema) = self.resolving_schemas.get(candidate) {
+            return Ok(Some(resolving_schema.clone()));
+        }
+        if let Some(value) = self.input_schemas.remove(candidate) {
+            // parsing a full schema from inside another schema. Other full schema will not inherit namespace
+            let full_name = self.get_schema_type_name(candidate.clone(), &value)?;
+            let parsed = self.parse(value, None)?;
+            self.parsed_schemas.insert(full_name.clone(), parsed);
+            return Ok(Some(Schema::Ref { name: full_name }));
+        }
+        Ok(None)
+    }
+
     /// Given a name, tries to retrieve the parsed schema from `parsed_schemas`.
     ///
     /// If a parsed schema is not found, it checks if a currently resolving
@@ -151,13 +172,20 @@ impl Parser {
     ) -> AvroResult<Schema> {
         let fully_qualified_name = Name::new_with_enclosing_namespace(name, enclosing_namespace)?;
 
-        if self.parsed_schemas.contains_key(&fully_qualified_name) {
-            return Ok(Schema::Ref {
-                name: fully_qualified_name,
-            });
+        if let Some(schema) = self.try_resolve_ref(&fully_qualified_name)? {
+            return Ok(schema);
         }
-        if let Some(resolving_schema) = self.resolving_schemas.get(&fully_qualified_name) {
-            return Ok(resolving_schema.clone());
+
+        // Matches Apache Avro Java (`ParseContext.find` / `Schema.Names.get`):
+        // if an unqualified reference is not found in the enclosing namespace,
+        // fall back to looking it up in the null namespace.
+        let can_fallback_to_null_namespace =
+            enclosing_namespace.is_some_and(|ns| !ns.is_empty()) && !name.contains('.');
+        if can_fallback_to_null_namespace {
+            let null_ns_name = Name::new(name)?;
+            if let Some(schema) = self.try_resolve_ref(&null_ns_name)? {
+                return Ok(schema);
+            }
         }
 
         // For good error reporting we add this check
@@ -170,25 +198,12 @@ impl Parser {
             _ => (),
         }
 
-        let value = self
-            .input_schemas
-            .remove(&fully_qualified_name)
-            // TODO make a better descriptive error message here that conveys that a named schema cannot be found
-            .ok_or_else(|| {
-                let full_name = fully_qualified_name.fullname(None);
-                if full_name == "bool" {
-                    Details::ParsePrimitiveSimilar(full_name, "boolean")
-                } else {
-                    Details::ParsePrimitive(full_name)
-                }
-            })?;
-
-        // parsing a full schema from inside another schema. Other full schema will not inherit namespace
-        let full_name = self.get_schema_type_name(fully_qualified_name, &value)?;
-        let parsed = self.parse(value, None)?;
-        self.parsed_schemas.insert(full_name.clone(), parsed);
-
-        Ok(Schema::Ref { name: full_name })
+        let full_name = fully_qualified_name.fullname(None);
+        if full_name == "bool" {
+            Err(Details::ParsePrimitiveSimilar(full_name, "boolean").into())
+        } else {
+            Err(Details::ParsePrimitive(full_name).into())
+        }
     }
 
     fn parse_precision_and_scale(
