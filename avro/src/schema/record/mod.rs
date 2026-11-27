@@ -16,6 +16,7 @@
 // under the License.
 
 mod field;
+pub(crate) use field::RecordFieldWithEnclosingNamespace;
 pub use field::{RecordField, RecordFieldBuilder};
 
 mod schema;

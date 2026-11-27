@@ -17,7 +17,10 @@
 
 use crate::AvroResult;
 use crate::error::Details;
-use crate::schema::{Documentation, Name, Names, Parser, Schema, SchemaKind};
+use crate::schema::{
+    Documentation, Name, Names, NamespaceRef, Parser, Schema, SchemaKind,
+    SchemaWithEnclosingNamespace,
+};
 use crate::types;
 use crate::util::MapHelper;
 use crate::validator::validate_record_field_name;
@@ -184,32 +187,56 @@ impl RecordField {
     }
 }
 
-impl Serialize for RecordField {
+pub(crate) struct RecordFieldWithEnclosingNamespace<'a> {
+    pub(crate) field: &'a RecordField,
+    pub(crate) enclosing_namespace: NamespaceRef<'a>,
+}
+
+impl Serialize for RecordFieldWithEnclosingNamespace<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("name", &self.name)?;
-        map.serialize_entry("type", &self.schema)?;
+        map.serialize_entry("name", &self.field.name)?;
+        map.serialize_entry(
+            "type",
+            &SchemaWithEnclosingNamespace {
+                schema: &self.field.schema,
+                enclosing_namespace: self.enclosing_namespace,
+            },
+        )?;
 
-        if let Some(default) = &self.default {
+        if let Some(default) = &self.field.default {
             map.serialize_entry("default", default)?;
         }
 
-        if let Some(doc) = &self.doc {
+        if let Some(doc) = &self.field.doc {
             map.serialize_entry("doc", doc)?;
         }
 
-        if !self.aliases.is_empty() {
-            map.serialize_entry("aliases", &self.aliases)?;
+        if !self.field.aliases.is_empty() {
+            map.serialize_entry("aliases", &self.field.aliases)?;
         }
 
-        for attr in &self.custom_attributes {
+        for attr in &self.field.custom_attributes {
             map.serialize_entry(attr.0, attr.1)?;
         }
 
         map.end()
+    }
+}
+
+impl Serialize for RecordField {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        RecordFieldWithEnclosingNamespace {
+            field: self,
+            enclosing_namespace: None,
+        }
+        .serialize(serializer)
     }
 }
 

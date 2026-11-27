@@ -24,6 +24,7 @@ mod record;
 mod resolve;
 mod union;
 
+use crate::schema::record::RecordFieldWithEnclosingNamespace;
 pub(crate) use crate::schema::resolve::{
     ResolvedOwnedSchema, resolve_names, resolve_names_with_schemata,
 };
@@ -369,14 +370,16 @@ impl Debug for FixedSchema {
 }
 
 impl FixedSchema {
-    fn serialize_to_map<S>(&self, mut map: S::SerializeMap) -> Result<S::SerializeMap, S::Error>
+    fn serialize_to_map<S>(
+        &self,
+        mut map: S::SerializeMap,
+        enclosing_namespace: NamespaceRef,
+    ) -> Result<S::SerializeMap, S::Error>
     where
         S: Serializer,
     {
         map.serialize_entry("type", "fixed")?;
-        if let Some(n) = self.name.namespace() {
-            map.serialize_entry("namespace", n)?;
-        }
+        serialize_namespace::<S>(&mut map, &self.name, enclosing_namespace)?;
         map.serialize_entry("name", &self.name.name())?;
         if let Some(docstr) = self.doc.as_ref() {
             map.serialize_entry("doc", docstr)?;
@@ -870,12 +873,56 @@ impl Schema {
     }
 }
 
-impl Serialize for Schema {
+fn serialize_namespace<S>(
+    map: &mut S::SerializeMap,
+    name: &Name,
+    enclosing_namespace: NamespaceRef,
+) -> Result<(), S::Error>
+where
+    S: Serializer,
+{
+    if let Some(n) = name.namespace() {
+        map.serialize_entry("namespace", n)?;
+    } else if enclosing_namespace.is_some_and(|ns| !ns.is_empty()) {
+        // Explicitly reset to the null namespace so re-parsing does not inherit
+        // the enclosing schema's namespace (matches Avro Java `Schema.Name.writeName`).
+        map.serialize_entry("namespace", "")?;
+    }
+    Ok(())
+}
+
+pub(crate) struct SchemaWithEnclosingNamespace<'a> {
+    pub(crate) schema: &'a Schema,
+    pub(crate) enclosing_namespace: NamespaceRef<'a>,
+}
+
+struct RecordFieldsWithEnclosingNamespace<'a> {
+    fields: &'a [RecordField],
+    enclosing_namespace: NamespaceRef<'a>,
+}
+
+impl Serialize for RecordFieldsWithEnclosingNamespace<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        match &self {
+        let mut seq = serializer.serialize_seq(Some(self.fields.len()))?;
+        for field in self.fields {
+            seq.serialize_element(&RecordFieldWithEnclosingNamespace {
+                field,
+                enclosing_namespace: self.enclosing_namespace,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for SchemaWithEnclosingNamespace<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self.schema {
             Schema::Ref { name } => serializer.serialize_str(&name.fullname(None)),
             Schema::Null => serializer.serialize_str("null"),
             Schema::Boolean => serializer.serialize_str("boolean"),
@@ -888,7 +935,13 @@ impl Serialize for Schema {
             Schema::Array(ArraySchema { items, attributes }) => {
                 let mut map = serializer.serialize_map(Some(2 + attributes.len()))?;
                 map.serialize_entry("type", "array")?;
-                map.serialize_entry("items", items)?;
+                map.serialize_entry(
+                    "items",
+                    &SchemaWithEnclosingNamespace {
+                        schema: items,
+                        enclosing_namespace: self.enclosing_namespace,
+                    },
+                )?;
                 for (key, value) in attributes {
                     map.serialize_entry(key, value)?;
                 }
@@ -897,7 +950,13 @@ impl Serialize for Schema {
             Schema::Map(MapSchema { types, attributes }) => {
                 let mut map = serializer.serialize_map(Some(2 + attributes.len()))?;
                 map.serialize_entry("type", "map")?;
-                map.serialize_entry("values", types)?;
+                map.serialize_entry(
+                    "values",
+                    &SchemaWithEnclosingNamespace {
+                        schema: types,
+                        enclosing_namespace: self.enclosing_namespace,
+                    },
+                )?;
                 for (key, value) in attributes {
                     map.serialize_entry(key, value)?;
                 }
@@ -907,7 +966,10 @@ impl Serialize for Schema {
                 let variants = inner.variants();
                 let mut seq = serializer.serialize_seq(Some(variants.len()))?;
                 for v in variants {
-                    seq.serialize_element(v)?;
+                    seq.serialize_element(&SchemaWithEnclosingNamespace {
+                        schema: v,
+                        enclosing_namespace: self.enclosing_namespace,
+                    })?;
                 }
                 seq.end()
             }
@@ -921,9 +983,7 @@ impl Serialize for Schema {
             }) => {
                 let mut map = serializer.serialize_map(None)?;
                 map.serialize_entry("type", "record")?;
-                if let Some(ref n) = name.namespace() {
-                    map.serialize_entry("namespace", n)?;
-                }
+                serialize_namespace::<S>(&mut map, name, self.enclosing_namespace)?;
                 map.serialize_entry("name", &name.name())?;
                 if let Some(docstr) = doc {
                     map.serialize_entry("doc", docstr)?;
@@ -931,7 +991,13 @@ impl Serialize for Schema {
                 if let Some(aliases) = aliases {
                     map.serialize_entry("aliases", aliases)?;
                 }
-                map.serialize_entry("fields", fields)?;
+                map.serialize_entry(
+                    "fields",
+                    &RecordFieldsWithEnclosingNamespace {
+                        fields,
+                        enclosing_namespace: name.namespace(),
+                    },
+                )?;
                 for attr in attributes {
                     map.serialize_entry(attr.0, attr.1)?;
                 }
@@ -947,9 +1013,7 @@ impl Serialize for Schema {
             }) => {
                 let mut map = serializer.serialize_map(None)?;
                 map.serialize_entry("type", "enum")?;
-                if let Some(ref n) = name.namespace() {
-                    map.serialize_entry("namespace", n)?;
-                }
+                serialize_namespace::<S>(&mut map, name, self.enclosing_namespace)?;
                 map.serialize_entry("name", &name.name())?;
                 map.serialize_entry("symbols", symbols)?;
 
@@ -969,7 +1033,7 @@ impl Serialize for Schema {
             }
             Schema::Fixed(fixed_schema) => {
                 let mut map = serializer.serialize_map(None)?;
-                map = fixed_schema.serialize_to_map::<S>(map)?;
+                map = fixed_schema.serialize_to_map::<S>(map, self.enclosing_namespace)?;
                 map.end()
             }
             Schema::Decimal(DecimalSchema {
@@ -980,7 +1044,7 @@ impl Serialize for Schema {
                 let mut map = serializer.serialize_map(None)?;
                 match inner {
                     InnerDecimalSchema::Fixed(fixed_schema) => {
-                        map = fixed_schema.serialize_to_map::<S>(map)?;
+                        map = fixed_schema.serialize_to_map::<S>(map, self.enclosing_namespace)?;
                     }
                     InnerDecimalSchema::Bytes => {
                         map.serialize_entry("type", "bytes")?;
@@ -1008,7 +1072,7 @@ impl Serialize for Schema {
                         map.serialize_entry("type", "string")?;
                     }
                     UuidSchema::Fixed(fixed_schema) => {
-                        map = fixed_schema.serialize_to_map::<S>(map)?;
+                        map = fixed_schema.serialize_to_map::<S>(map, self.enclosing_namespace)?;
                     }
                 }
                 map.serialize_entry("logicalType", "uuid")?;
@@ -1071,11 +1135,24 @@ impl Serialize for Schema {
             Schema::Duration(fixed) => {
                 let map = serializer.serialize_map(None)?;
 
-                let mut map = fixed.serialize_to_map::<S>(map)?;
+                let mut map = fixed.serialize_to_map::<S>(map, self.enclosing_namespace)?;
                 map.serialize_entry("logicalType", "duration")?;
                 map.end()
             }
         }
+    }
+}
+
+impl Serialize for Schema {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        SchemaWithEnclosingNamespace {
+            schema: self,
+            enclosing_namespace: None,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -1094,7 +1171,10 @@ fn parsing_canonical_form(schema: &JsonValue, defined_names: &mut HashSet<String
 fn pcf_map(schema: &Map<String, JsonValue>, defined_names: &mut HashSet<String>) -> String {
     let typ = schema.get("type").and_then(|v| v.as_str());
     let name = if is_named_type(typ) {
-        let ns = schema.get("namespace").and_then(|v| v.as_str());
+        let ns = schema
+            .get("namespace")
+            .and_then(|v| v.as_str())
+            .filter(|n| !n.is_empty());
         let raw_name = schema.get("name").and_then(|v| v.as_str());
         Some(format!(
             "{}{}",
